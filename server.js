@@ -2,6 +2,7 @@ import 'dotenv/config';
 import express from 'express';
 import cors from 'cors';
 import Stripe from 'stripe';
+import crypto from 'crypto';
 
 /* ============================================================
    STRIPE CLIENT
@@ -98,6 +99,32 @@ app.post('/api/webhook', express.raw({ type: 'application/json' }), async (req, 
 
 app.use(express.json());
 
+/* ============================================================
+   ACCESS CONTROL
+   Every /api route below (checkout, billing, Connect payouts,
+   invoices, tax) acts with the Stripe secret key, so it must not be
+   callable by the public. The website sends a shared key in the
+   `x-api-key` header; set the same INTERNAL_API_KEY on both
+   services. /health and the Stripe webhook (signature-verified)
+   stay open.
+   ============================================================ */
+function keysMatch(a, b) {
+  const ab = Buffer.from(String(a || ''));
+  const bb = Buffer.from(String(b || ''));
+  return ab.length === bb.length && ab.length > 0 && crypto.timingSafeEqual(ab, bb);
+}
+app.use('/api', (req, res, next) => {
+  const expected = process.env.INTERNAL_API_KEY;
+  if (!expected) {
+    console.error('INTERNAL_API_KEY is not set; refusing API request');
+    return res.status(503).json({ error: 'Service not configured' });
+  }
+  if (!keysMatch(req.headers['x-api-key'], expected)) {
+    return res.status(401).json({ error: 'Unauthorized' });
+  }
+  next();
+});
+
 app.get('/health', (req, res) => res.json({ ok: true }));
 
 /* ============================================================
@@ -117,6 +144,7 @@ app.post('/api/checkout/session', async (req, res) => {
       priceId,
       mode = 'subscription',
       customerEmail,
+      clientReferenceId,
       planKey,
       successUrl,
       cancelUrl,
@@ -146,7 +174,7 @@ app.post('/api/checkout/session', async (req, res) => {
       mode, // 'subscription' for recurring plans, 'payment' for one-time
       line_items: [{ price: priceId, quantity: 1 }],
       customer_email: customerEmail || undefined,
-      client_reference_id: customerEmail || undefined,
+      client_reference_id: clientReferenceId ? String(clientReferenceId) : undefined,
       metadata,
       automatic_tax: { enabled: automaticTax },
       // Address is only required when Tax is on; still useful for receipts.
